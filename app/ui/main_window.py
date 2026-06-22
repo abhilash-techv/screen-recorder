@@ -1,8 +1,8 @@
 """Main application window."""
 
-import logging
 from enum import Enum, auto
 from pathlib import Path
+from typing import Optional
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -12,8 +12,10 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
 from app.recording_service import RecordingService, RecordingError
-
-logger = logging.getLogger(__name__)
+from app.portal import (
+    ScreenCastPortal, PipeWireStream, PortalError,
+    build_ffmpeg_screen_args, SOURCE_MONITOR, CURSOR_EMBEDDED,
+)
 
 
 class RecorderState(Enum):
@@ -32,6 +34,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self._state = RecorderState.IDLE
         self._service = RecordingService()
+        self._portal: Optional[ScreenCastPortal] = None
+        self._stream: Optional[PipeWireStream] = None
         self._setup_window()
         self._build_ui()
         self._apply_state()
@@ -84,7 +88,6 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------- state machine
 
     def _apply_state(self) -> None:
-        """Sync UI to current RecorderState."""
         recording = self._state == RecorderState.RECORDING
         self._start_btn.setEnabled(not recording)
         self._stop_btn.setEnabled(recording)
@@ -95,44 +98,75 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ handlers
 
     def _on_start(self) -> None:
-        output = Path.home() / "Videos" / "recording.mp4"
-        logger.info("Requesting recording start. Output: %s", output)
+        # 1. Negotiate portal / PipeWire stream
+        self._status_label.setText("Waiting for screen picker…")
+        self._start_btn.setEnabled(False)
 
-        # Stub command — records silence to a null muxer so we can test
-        # process lifecycle without screen capture (added in Task 4).
+        try:
+            self._portal = ScreenCastPortal()
+            self._stream = self._portal.request_stream(
+                source_type=SOURCE_MONITOR,
+                cursor_mode=CURSOR_EMBEDDED,
+            )
+        except PortalError as exc:
+            QMessageBox.critical(self, "Screen Capture Error", str(exc))
+            self._status_label.setText("Ready")
+            self._start_btn.setEnabled(True)
+            return
+
+        # 2. Build FFmpeg command
+        output = Path.home() / "Videos" / "recording.mp4"
+
         ffmpeg_args = [
             "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
-            "-t", "3600",          # max 1 h; stop() cancels earlier
-            "-c:a", "aac",
+            # Screen via PipeWire
+            *build_ffmpeg_screen_args(self._stream),
+            # Encode
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
             str(output),
         ]
 
+        # 3. Launch FFmpeg
         try:
             self._service.start(output, ffmpeg_args)
         except RecordingError as exc:
             QMessageBox.critical(self, "Recording Error", str(exc))
+            self._cleanup_portal()
+            self._status_label.setText("Ready")
+            self._start_btn.setEnabled(True)
             return
 
         self._state = RecorderState.RECORDING
         self._apply_state()
 
     def _on_stop(self) -> None:
-        logger.info("Requesting recording stop.")
         try:
             self._service.stop()
         except RecordingError as exc:
             QMessageBox.critical(self, "Recording Error", str(exc))
             return
+        finally:
+            self._cleanup_portal()
 
         self._state = RecorderState.IDLE
         self._apply_state()
 
+    # --------------------------------------------------------- helpers
+
+    def _cleanup_portal(self) -> None:
+        """Close portal session and release PipeWire fd."""
+        if self._portal and self._stream:
+            self._portal.close_session(self._stream.session_path)
+        self._portal = None
+        self._stream = None
+
     # --------------------------------------------------------- window close
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        """Ensure FFmpeg is stopped before the window closes."""
         if self._service.is_recording:
-            logger.info("Window closing; stopping active recording.")
             self._service.stop()
+        self._cleanup_portal()
         super().closeEvent(event)
