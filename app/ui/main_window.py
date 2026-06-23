@@ -17,15 +17,12 @@ from PyQt6.QtGui import QFont
 from app.recording_service import RecordingService, RecordingError
 from app.portal import (
     ScreenCastPortal, PipeWireStream, PortalError,
-    build_ffmpeg_screen_args, SOURCE_MONITOR, CURSOR_EMBEDDED,
+    build_gst_pipeline, SOURCE_MONITOR, CURSOR_EMBEDDED,
 )
 from app.utils import timestamped_output_path
 from app.settings import AppSettings
 from app.ui.settings_dialog import SettingsDialog
-from app.audio import (
-    build_ffmpeg_mic_args, default_microphone,
-    build_ffmpeg_system_audio_args, default_system_audio,
-)
+from app.audio import default_microphone, default_system_audio
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +170,7 @@ class MainWindow(QMainWindow):
     def _on_start(self) -> None:
         # 0. Pre-flight checks
         try:
-            _check_ffmpeg()
+            _check_gstreamer()
             _check_output_dir(self._settings.output_dir)
         except EnvironmentError as exc:
             _show_error(self, "Cannot Start Recording", str(exc))
@@ -204,13 +201,18 @@ class MainWindow(QMainWindow):
         if not sysaudio:
             logger.warning("No system audio monitor found.")
 
-        # 3. Build + launch FFmpeg
-        output      = timestamped_output_path(self._settings.output_dir)
-        ffmpeg_args = _build_ffmpeg_args(self._stream, mic, sysaudio, output)
-        logger.debug("FFmpeg cmd: %s", " ".join(ffmpeg_args))
+        # 3. Build + launch GStreamer pipeline
+        output   = timestamped_output_path(self._settings.output_dir)
+        gst_cmd  = build_gst_pipeline(
+            self._stream,
+            output_path=str(output),
+            mic_device=mic.name if mic else "",
+            sys_device=sysaudio.name if sysaudio else "",
+        )
+        logger.debug("GST cmd: %s", " ".join(gst_cmd))
 
         try:
-            self._service.start(output, ffmpeg_args)
+            self._service.start(output, gst_cmd)
         except RecordingError as exc:
             _show_error(self, "Recording Error", _recording_message(exc))
             self._cleanup_portal()
@@ -256,14 +258,15 @@ class MainWindow(QMainWindow):
 
 # ------------------------------------------------------------------ pre-flight checks
 
-def _check_ffmpeg() -> None:
-    """Raise EnvironmentError if ffmpeg binary is not on PATH."""
+def _check_gstreamer() -> None:
+    """Raise EnvironmentError if gst-launch-1.0 or pipewiresrc are missing."""
     import shutil
-    if not shutil.which("ffmpeg"):
+    if not shutil.which("gst-launch-1.0"):
         raise EnvironmentError(
-            "FFmpeg is not installed or not on PATH.\n\n"
+            "GStreamer is not installed.\n\n"
             "Install it with:\n"
-            "    sudo apt install ffmpeg"
+            "    sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire "
+            "gstreamer1.0-plugins-good gstreamer1.0-libav"
         )
 
 
@@ -303,19 +306,23 @@ def _portal_message(exc: PortalError) -> str:
 def _recording_message(exc: RecordingError) -> str:
     msg = str(exc)
     if "exited immediately" in msg.lower():
+        # Extract the stderr from the message for display
+        details = msg.split("\n", 1)[1].strip() if "\n" in msg else msg
         return (
             "The recording process failed to start.\n\n"
             "Possible causes:\n"
-            "• Missing codec (libx264) — install ffmpeg from Ubuntu repos\n"
+            "• Missing GStreamer plugin — run:\n"
+            "  sudo apt install gstreamer1.0-plugins-ugly gstreamer1.0-libav\n"
             "• PipeWire stream not available\n"
             "• Output directory not writable\n\n"
-            f"Details:\n{msg}"
+            f"Details:\n{details}"
         )
-    if "not found" in msg.lower() or "ffmpeg not found" in msg.lower():
+    if "not found" in msg.lower():
         return (
-            "FFmpeg failed to start.\n\n"
-            "Install FFmpeg:\n"
-            "    sudo apt install ffmpeg"
+            "GStreamer (gst-launch-1.0) is not installed.\n\n"
+            "Install it:\n"
+            "    sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire "
+            "gstreamer1.0-plugins-ugly gstreamer1.0-libav"
         )
     return f"Recording error:\n{msg}"
 
@@ -328,64 +335,3 @@ def _show_error(parent: QMainWindow, title: str, message: str) -> None:
     box.setText(message)
     box.setStandardButtons(QMessageBox.StandardButton.Ok)
     box.exec()
-
-
-# ------------------------------------------------------------------ FFmpeg pipeline builder
-
-def _build_ffmpeg_args(
-    stream: "PipeWireStream",
-    mic: Optional["AudioDevice"],  # noqa: F821
-    sysaudio: Optional["AudioDevice"],  # noqa: F821
-    output: Path,
-) -> list[str]:
-    """
-    Construct the full FFmpeg argument list for screen + optional audio.
-
-    Input index mapping:
-        0   — screen (PipeWire)
-        1   — microphone (pulse)     if present
-        1/2 — system audio (pulse)   if present
-
-    Audio mixing:
-        both  → upmix mono mic to stereo, then amix=inputs=2:normalize=0
-        one   → direct passthrough
-        none  → video-only
-    """
-    args = ["ffmpeg", "-y"]
-
-    args += build_ffmpeg_screen_args(stream)
-
-    has_mic = mic is not None
-    has_sys = sysaudio is not None
-
-    if has_mic:
-        args += build_ffmpeg_mic_args(mic)
-    if has_sys:
-        args += build_ffmpeg_system_audio_args(sysaudio)
-
-    args += [
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
-    ]
-
-    if has_mic and has_sys:
-        args += [
-            "-filter_complex",
-            "[1:a]aformat=channel_layouts=stereo[mic_s];[mic_s][2:a]amix=inputs=2:normalize=0[aout]",
-            "-map", "0:v",
-            "-map", "[aout]",
-            "-c:a", "aac",
-            "-b:a", "192k",
-        ]
-    elif has_mic or has_sys:
-        args += [
-            "-map", "0:v",
-            "-map", "1:a",
-            "-c:a", "aac",
-            "-b:a", "128k",
-        ]
-
-    args.append(str(output))
-    return args

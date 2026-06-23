@@ -259,18 +259,101 @@ def _run_loop_with_timeout(loop: GLib.MainLoop, timeout_s: int) -> None:
     loop.run()
 
 
-# ------------------------------------------------------------------ FFmpeg arg builder
+# ------------------------------------------------------------------ GStreamer pipeline builder
 
-def build_ffmpeg_screen_args(stream: PipeWireStream) -> list[str]:
+def build_gst_pipeline(
+    stream: PipeWireStream,
+    output_path: str,
+    mic_device: str = "",
+    sys_device: str = "",
+) -> list[str]:
     """
-    Return FFmpeg input args for a PipeWire screen stream.
+    Build a gst-launch-1.0 command list (each token a separate argv element).
 
-    Example: ["-f", "pipewire", "-i", "fd:5?stream.node=42"]
+    Ubuntu 24.04 FFmpeg 6.1 omits the PipeWire demuxer; GStreamer with
+    gstreamer1.0-pipewire is the correct capture backend.
 
-    Caller appends audio inputs + output/codec args before passing
-    the full list to RecordingService.start().
+    Required packages:
+        sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav
+
+    Pipeline topology (video-only example):
+        pipewiresrc ! videoconvert ! x264enc ! h264parse ! mp4mux ! filesink
+
+    Audio strategy:
+        mic + sys  → audiomixer (two pulsesrc) → avenc_aac → mp4mux
+        mic only / sys only → single pulsesrc → avenc_aac → mp4mux
+        none       → video only
     """
-    return [
-        "-f", "pipewire",
-        "-i", f"fd:{stream.fd}?stream.node={stream.node_id}",
+    has_mic = bool(mic_device)
+    has_sys = bool(sys_device)
+
+    # gst-launch-1.0 accepts individual tokens; build as a list and join with
+    # spaces into a single pipeline string (Popen receives it as one argument).
+    parts: list[str] = []
+
+    # ── video source ────────────────────────────────────────────────────────
+    # No strict caps filter between pipewiresrc and videoconvert — let
+    # GStreamer negotiate the format automatically. Caps filters can cause
+    # "syntax error" if the negotiated caps don't exactly match.
+    parts += [
+        "pipewiresrc", f"fd={stream.fd}", f"path={stream.node_id}",
+        "do-timestamp=true",
+        "!", "videoconvert",
+        "!", "video/x-raw,format=I420",
+        "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast",
+        "!", "video/x-h264,profile=baseline",
+        "!", "h264parse",
+        "!", "queue", "name=vqueue",
     ]
+
+    # ── audio source(s) ─────────────────────────────────────────────────────
+    if has_mic and has_sys:
+        parts += [
+            "audiomixer", "name=mix",
+            "!", "avenc_aac", "bitrate=192000",
+            "!", "aacparse",
+            "!", "queue", "name=aqueue",
+            "pulsesrc", f"device={mic_device}",
+            "!", "audioconvert", "!", "audioresample",
+            "!", "audio/x-raw,channels=2,rate=44100",
+            "!", "mix.",
+            "pulsesrc", f"device={sys_device}",
+            "!", "audioconvert", "!", "audioresample",
+            "!", "audio/x-raw,channels=2,rate=44100",
+            "!", "mix.",
+        ]
+    elif has_mic:
+        parts += [
+            "pulsesrc", f"device={mic_device}",
+            "!", "audioconvert", "!", "audioresample",
+            "!", "audio/x-raw,channels=1,rate=44100",
+            "!", "avenc_aac", "bitrate=128000",
+            "!", "aacparse",
+            "!", "queue", "name=aqueue",
+        ]
+    elif has_sys:
+        parts += [
+            "pulsesrc", f"device={sys_device}",
+            "!", "audioconvert", "!", "audioresample",
+            "!", "audio/x-raw,channels=2,rate=44100",
+            "!", "avenc_aac", "bitrate=128000",
+            "!", "aacparse",
+            "!", "queue", "name=aqueue",
+        ]
+
+    # ── muxer + sink ────────────────────────────────────────────────────────
+    parts += ["mp4mux", "name=mux", "!", "filesink", f"location={output_path}"]
+    parts += ["vqueue.", "!", "mux.video_0"]
+    if has_mic or has_sys:
+        parts += ["aqueue.", "!", "mux.audio_0"]
+
+    # Pass each token as a separate argv element — gst-launch-1.0 does NOT
+    # accept the entire pipeline as one quoted string argument.
+    return ["gst-launch-1.0", "-e"] + parts
+
+
+# Keep for backward compat (unused but avoids import errors)
+def build_ffmpeg_screen_args(stream: PipeWireStream) -> list[str]:
+    return ["-f", "pipewire", "-i", f"fd:{stream.fd}?stream.node={stream.node_id}"]
