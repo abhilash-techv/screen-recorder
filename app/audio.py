@@ -1,202 +1,171 @@
 """
-Audio helpers — device enumeration and FFmpeg input arg builders.
+Audio helpers — device enumeration for PipeWire/PulseAudio.
 
-Supports microphone (Task 5) and system audio (Task 6).
-Uses PipeWire-pulse compatibility layer (pactl) available on Ubuntu 24.04.
+Enumeration strategy (in order):
+  1. pactl list sources  (pipewire-pulse / pulseaudio-utils)
+  2. pw-cli list-objects (raw PipeWire fallback — always present on Ubuntu 24.04)
+
+GStreamer pipeline uses pulsesrc with the device name from enumeration.
 """
 
 import logging
+import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 
-# ------------------------------------------------------------------ data
-
 @dataclass
 class AudioDevice:
-    """Represents a PulseAudio/PipeWire audio source or sink."""
-    name: str        # pactl device name (use as FFmpeg device string)
-    description: str # human-readable label for UI
+    """Represents a PipeWire/PulseAudio audio source."""
+    name: str         # device name for pulsesrc device=<name>
+    description: str  # human-readable label
     is_default: bool = False
+
+
+# ------------------------------------------------------------------ public API
+
+def list_microphones() -> list[AudioDevice]:
+    """Return input sources (not monitors)."""
+    return [d for d in _enumerate_sources() if not d.name.endswith(".monitor")]
+
+
+def list_system_audio_monitors() -> list[AudioDevice]:
+    """Return monitor sources (system audio loopback)."""
+    return [d for d in _enumerate_sources() if d.name.endswith(".monitor")]
+
+
+def default_microphone() -> Optional[AudioDevice]:
+    mics = list_microphones()
+    return next((d for d in mics if d.is_default), None) or (mics[0] if mics else None)
+
+
+def default_system_audio() -> Optional[AudioDevice]:
+    monitors = list_system_audio_monitors()
+    return next((d for d in monitors if d.is_default), None) or (monitors[0] if monitors else None)
 
 
 # ------------------------------------------------------------------ enumeration
 
-def list_microphones() -> list[AudioDevice]:
-    """
-    Return available microphone sources via pactl.
-
-    Falls back to an empty list if pactl is unavailable (e.g. headless CI).
-    """
-    devices = _list_pa_devices("sources")
-    microphones = [d for d in devices if not d.name.endswith(".monitor")]
-    logger.debug("Detected %d microphone candidates.", len(microphones))
-    return devices
-
-
-def list_system_audio_monitors() -> list[AudioDevice]:
-    """
-    Return PipeWire monitor sources (system audio loopback).
-
-    On PipeWire, every sink automatically has a matching '.monitor' source
-    that captures all audio playing through that sink.
-    """
-    sources = _list_pa_devices("sources")
-    monitors = [s for s in sources if s.name.endswith(".monitor")]
-    logger.debug("Detected %d system audio monitor candidates.", len(monitors))
-    return monitors
+def _enumerate_sources() -> list[AudioDevice]:
+    """Try pactl first, fall back to pw-cli."""
+    devices = _try_pactl()
+    if devices:
+        return devices
+    devices = _try_pwcli()
+    if devices:
+        return devices
+    logger.warning("No audio devices found via pactl or pw-cli.")
+    return []
 
 
-def default_microphone() -> Optional[AudioDevice]:
-    """Return the default mic source, or None if unavailable."""
-    devices = list_microphones()
-    # Prefer explicitly flagged default; fall back to first non-monitor source
-    for d in devices:
-        if d.is_default and not d.name.endswith(".monitor"):
-            logger.debug("Selected default microphone: %s", d.name)
-            return d
-    for d in devices:
-        if not d.name.endswith(".monitor"):
-            logger.debug("Selected first microphone fallback: %s", d.name)
-            return d
-    logger.debug("No microphone device selected.")
-    return None
-
-
-def default_system_audio() -> Optional[AudioDevice]:
-    """Return the default system audio monitor, or None if unavailable."""
-    monitors = list_system_audio_monitors()
-    for d in monitors:
-        if d.is_default:
-            logger.debug("Selected default system audio monitor: %s", d.name)
-            return d
-    selected = monitors[0] if monitors else None
-    if selected:
-        logger.debug("Selected first system audio monitor fallback: %s", selected.name)
-    else:
-        logger.debug("No system audio monitor selected.")
-    return selected
-
-
-# ------------------------------------------------------------------ FFmpeg arg builders
-
-def build_ffmpeg_mic_args(device: Optional[AudioDevice] = None) -> list[str]:
-    """
-    Return FFmpeg input args for microphone capture.
-
-    Uses the PulseAudio/PipeWire-pulse backend (-f pulse).
-    Passing 'default' as the device name selects the system default mic.
-
-    Args:
-        device: Specific AudioDevice to use, or None for system default.
-
-    Returns:
-        e.g. ["-f", "pulse", "-ac", "1", "-i", "alsa_input.pci-…"]
-    """
-    dev_name = device.name if device else "default"
-    return [
-        "-f", "pulse",
-        "-ac", "1",          # mono mic — stereo rarely useful for voice
-        "-ar", "44100",
-        "-i", dev_name,
-    ]
-
-
-def build_ffmpeg_system_audio_args(device: Optional[AudioDevice] = None) -> list[str]:
-    """
-    Return FFmpeg input args for system audio (loopback monitor).
-
-    Args:
-        device: Specific monitor AudioDevice, or None for system default.
-
-    Returns:
-        e.g. ["-f", "pulse", "-ac", "2", "-i", "alsa_output.pci-….monitor"]
-    """
-    dev_name = device.name if device else "default.monitor"
-    return [
-        "-f", "pulse",
-        "-ac", "2",          # stereo for system audio
-        "-ar", "44100",
-        "-i", dev_name,
-    ]
-
-
-# ------------------------------------------------------------------ internal
-
-def _list_pa_devices(kind: str) -> list[AudioDevice]:
-    """
-    Parse `pactl list <kind>` output into AudioDevice list.
-
-    kind: 'sources' or 'sinks'
-    """
+def _try_pactl() -> list[AudioDevice]:
     try:
-        logger.debug("Running pactl list %s.", kind)
-        result = subprocess.run(
-            ["pactl", "list", kind],
-            capture_output=True,
-            text=True,
-            timeout=5,
+        r = subprocess.run(
+            ["pactl", "list", "sources"],
+            capture_output=True, text=True, timeout=5,
         )
+        if r.returncode == 0 and r.stdout.strip():
+            devices = _parse_pactl_output(r.stdout)
+            logger.info("Audio devices via pactl: %d found.", len(devices))
+            return devices
     except FileNotFoundError:
-        logger.warning("pactl not found — audio device enumeration unavailable.")
-        return []
+        logger.debug("pactl not found.")
     except subprocess.TimeoutExpired:
         logger.warning("pactl timed out.")
+    return []
+
+
+def _try_pwcli() -> list[AudioDevice]:
+    """
+    Parse `pw-cli list-objects Node` to extract Audio/Source and Audio/Sink nodes.
+    For each Audio/Sink we also synthesise a .monitor source.
+    """
+    try:
+        r = subprocess.run(
+            ["pw-cli", "list-objects", "Node"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except FileNotFoundError:
+        logger.warning("pw-cli not found — cannot enumerate audio devices.")
+        return []
+    except subprocess.TimeoutExpired:
+        logger.warning("pw-cli timed out.")
         return []
 
-    if result.returncode != 0:
-        logger.warning("pactl list %s failed: %s", kind, result.stderr.strip())
+    if r.returncode != 0:
+        logger.warning("pw-cli failed: %s", r.stderr.strip())
         return []
 
-    devices = _parse_pactl_output(result.stdout)
-    logger.debug("pactl listed %d %s devices.", len(devices), kind)
+    devices = _parse_pwcli_output(r.stdout)
+    logger.info("Audio devices via pw-cli: %d found.", len(devices))
     return devices
 
+
+# ------------------------------------------------------------------ parsers
 
 def _parse_pactl_output(output: str) -> list[AudioDevice]:
-    """Parse pactl list sources/sinks text into AudioDevice objects."""
     devices: list[AudioDevice] = []
-    current_name: Optional[str] = None
-    current_desc: Optional[str] = None
-    is_default_starred = False
+    cur_name: Optional[str] = None
+    cur_desc: Optional[str] = None
+    cur_default = False
 
     for line in output.splitlines():
-        stripped = line.strip()
+        s = line.strip()
+        if s.startswith("Source #"):
+            if cur_name:
+                devices.append(AudioDevice(cur_name, cur_desc or cur_name, cur_default))
+            cur_name = cur_desc = None
+            cur_default = False
+        elif s.startswith("Name:"):
+            cur_name = s.split(":", 1)[1].strip()
+        elif s.startswith("Description:"):
+            cur_desc = s.split(":", 1)[1].strip()
+        elif s.startswith("* ") or "* Default" in s:
+            cur_default = True
 
-        # New device block starts with "Source #N" or "Sink #N"
-        if stripped.startswith(("Source #", "Sink #")):
-            if current_name:
-                devices.append(AudioDevice(
-                    name=current_name,
-                    description=current_desc or current_name,
-                    is_default=is_default_starred,
-                ))
-            current_name = None
-            current_desc = None
-            is_default_starred = False
-
-        elif stripped.startswith("Name:"):
-            current_name = stripped.split(":", 1)[1].strip()
-
-        elif stripped.startswith("Description:"):
-            current_desc = stripped.split(":", 1)[1].strip()
-
-        # pactl marks default with a '*' on the State line in some versions;
-        # more reliably: check if this block's Name matches `pactl info` default
-        # (we do a simpler heuristic: description containing "Default")
-        elif "* Default" in stripped or stripped.startswith("* "):
-            is_default_starred = True
-
-    # Flush last block
-    if current_name:
-        devices.append(AudioDevice(
-            name=current_name,
-            description=current_desc or current_name,
-            is_default=is_default_starred,
-        ))
-
-    logger.debug("Found %d audio devices.", len(devices))
+    if cur_name:
+        devices.append(AudioDevice(cur_name, cur_desc or cur_name, cur_default))
     return devices
+
+
+def _parse_pwcli_output(output: str) -> list[AudioDevice]:
+    """
+    Extract node.name, node.description, media.class from pw-cli output.
+    Produces AudioDevice for Audio/Source nodes.
+    Synthesises .monitor device for Audio/Sink nodes.
+    """
+    devices: list[AudioDevice] = []
+
+    # Split into per-object blocks on "id N, type PipeWire:Interface:Node"
+    blocks = re.split(r'id \d+, type PipeWire:Interface:Node', output)
+
+    for block in blocks:
+        name  = _pwcli_attr(block, "node.name")
+        desc  = _pwcli_attr(block, "node.description")
+        klass = _pwcli_attr(block, "media.class")
+
+        if not name or not klass:
+            continue
+
+        if klass == "Audio/Source":
+            devices.append(AudioDevice(
+                name=name,
+                description=desc or name,
+            ))
+        elif klass == "Audio/Sink":
+            # Synthesise the monitor source for this sink
+            devices.append(AudioDevice(
+                name=f"{name}.monitor",
+                description=f"{desc or name} (monitor)",
+            ))
+
+    return devices
+
+
+def _pwcli_attr(block: str, key: str) -> Optional[str]:
+    """Extract a quoted value for `key = "value"` from a pw-cli block."""
+    m = re.search(rf'{re.escape(key)}\s*=\s*"([^"]*)"', block)
+    return m.group(1) if m else None
