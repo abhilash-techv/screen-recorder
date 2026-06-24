@@ -9,13 +9,14 @@ description = "Lightweight screen recorder for Ubuntu 24.04 LTS (Wayland)"
 requires-python = ">=3.12"
 dependencies = [
     "PyQt6>=6.6.0",
-    "dbus-python>=1.3.2",
-    "PyGObject>=3.44.0",
+    # dbus-python and PyGObject must be installed via apt (need C headers):
+    #   sudo apt install python3-dbus python3-gi
 ]
-
-[project.scripts]
-screen-recorder = "main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["app*"]
+
+[tool.uv]
+# System site-packages needed for dbus and gi (installed via apt)
+system-site-packages = true

@@ -1,12 +1,21 @@
 # Screen Recorder
 
-Lightweight screen recorder for Ubuntu 24.04 LTS (Wayland).
+Lightweight screen recorder for Ubuntu 24.04 LTS (Wayland).  
+Records screen, microphone, and system audio into a timestamped MP4.
 
-**Stack:** Python 3.12 · PyQt6 · FFmpeg · PipeWire · xdg-desktop-portal
+**Stack:** Python 3.12 · PyQt6 · GStreamer · PipeWire · xdg-desktop-portal
 
 ---
 
-## Quick install
+## Requirements
+
+- Ubuntu 24.04 LTS in a **Wayland** session
+- Python 3.12+
+- Internet connection (installer downloads `uv` and `PyQt6` if not present)
+
+---
+
+## Install
 
 ```bash
 git clone <repo-url> screen-recorder
@@ -14,65 +23,64 @@ cd screen-recorder
 bash install.sh
 ```
 
-Then run:
+The installer will:
+1. Install system dependencies via `apt` (GStreamer, PipeWire, python3-dbus, etc.)
+2. Install `uv` if not already present
+3. Create a Python venv with `PyQt6` under `~/.local/share/screen-recorder/`
+4. Write a launcher to `~/.local/bin/screen-recorder`
+5. Register a desktop entry (appears in the application menu)
+
+---
+
+## Run
+
 ```bash
+# From terminal
 screen-recorder
-# or launch from the application menu
+
+# Or open the application menu and search for "Screen Recorder"
+```
+
+> **First run:** Make sure `~/.local/bin` is in your PATH.  
+> If not, add this to `~/.bashrc` or `~/.profile` and restart your terminal:
+> ```bash
+> export PATH="$HOME/.local/bin:$PATH"
+> ```
+
+---
+
+## Upgrade
+
+```bash
+cd screen-recorder          # your cloned repo
+git pull
+bash install.sh             # prompts to reinstall
 ```
 
 ---
 
-## Manual setup (development)
-
-### System dependencies
+## Uninstall
 
 ```bash
-sudo apt install \
-    ffmpeg pipewire \
-    xdg-desktop-portal xdg-desktop-portal-gnome \
-    python3-dbus python3-gi python3-venv
+bash install.sh --remove
 ```
 
-### Python environment
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-
-# PyGObject and dbus-python are better from system packages on Ubuntu
-export PYTHONPATH="/usr/lib/python3/dist-packages:$PYTHONPATH"
-
-pip install PyQt6>=6.6.0
-python main.py
-```
+Removes `~/.local/share/screen-recorder/`, the launcher, and the desktop entry.  
+Does **not** remove apt-installed system packages.
 
 ---
 
 ## Usage
 
-1. Click **⏺ Start Recording** — the system screen picker dialog appears
-2. Select a monitor or window to capture
-3. Recording begins; elapsed time is shown
-4. Click **⏹ Stop Recording** — file saved to `~/Videos/recording_YYYY-MM-DD_HH-MM-SS.mp4`
-5. Click **⚙ Settings** to change the output directory
+| Step | Action |
+|---|---|
+| 1 | Click **⏺ Start Recording** |
+| 2 | Select a monitor or window in the system screen picker |
+| 3 | Recording runs; elapsed time shown in the window |
+| 4 | Click **⏹ Stop Recording** |
+| 5 | File saved to `~/Videos/recording_YYYY-MM-DD_HH-MM-SS.mp4` |
 
----
-
-## Logs
-
-The app writes detailed debug logs to:
-
-```text
-~/.local/state/screen-recorder/screen-recorder.log
-```
-
-If `XDG_STATE_HOME` is set, logs are written under:
-
-```text
-$XDG_STATE_HOME/screen-recorder/screen-recorder.log
-```
-
-Log files rotate automatically after they grow, keeping up to 5 backups.
+Click **⚙ Settings** to change the output directory.
 
 ---
 
@@ -80,10 +88,42 @@ Log files rotate automatically after they grow, keeping up to 5 backups.
 
 | Source | Behaviour |
 |---|---|
-| Microphone | Captured automatically if a mic is detected via PulseAudio/PipeWire |
-| System audio | Captured via `.monitor` source if available |
-| Both present | Mixed with `amix` into a single stereo AAC track |
-| None found | Video-only recording (no crash) |
+| Microphone | Captured as mono (plays through both L and R speakers) |
+| System audio | Captured as stereo |
+| Both present | Mixed at 50% each to avoid clipping |
+| None found | Video-only recording — no error |
+
+---
+
+## Logs
+
+```
+~/.local/state/screen-recorder/screen-recorder.log
+```
+
+Rotates automatically; keeps up to 5 backups.
+
+---
+
+## Development setup
+
+```bash
+# System deps
+sudo apt install \
+    gstreamer1.0-tools gstreamer1.0-pipewire \
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+    pipewire pipewire-pulse \
+    xdg-desktop-portal xdg-desktop-portal-gnome \
+    python3-dbus python3-gi
+
+# Python env (uv)
+uv venv --system-site-packages
+source .venv/bin/activate
+uv pip install PyQt6
+
+# Run
+python main.py
+```
 
 ---
 
@@ -91,28 +131,36 @@ Log files rotate automatically after they grow, keeping up to 5 backups.
 
 ```
 screen-recorder/
-├── main.py                        # Entry point
-├── pyproject.toml                 # Package metadata
-├── requirements.txt               # Pip dependencies
-├── install.sh                     # One-shot installer
-├── screen-recorder.desktop        # Desktop entry
+├── main.py                    # Entry point + logging setup
+├── pyproject.toml             # Package metadata (uv/pip)
+├── install.sh                 # Installer / uninstaller
+├── screen-recorder.desktop    # XDG desktop entry
 └── app/
-    ├── audio.py                   # Mic/sysaudio enumeration + FFmpeg arg builders
-    ├── portal.py                  # xdg-desktop-portal ScreenCast handshake
-    ├── recording_service.py       # FFmpeg subprocess lifecycle
-    ├── settings.py                # QSettings-backed persistent config
-    ├── utils.py                   # Timestamped filename helper
+    ├── audio.py               # Audio device enumeration (pactl / pw-cli)
+    ├── portal.py              # xdg-desktop-portal ScreenCast + GStreamer pipeline
+    ├── recording_service.py   # GStreamer subprocess lifecycle
+    ├── settings.py            # Persistent config via QSettings
+    ├── utils.py               # Timestamped filename helper
     └── ui/
-        ├── main_window.py         # Main window + FFmpeg pipeline builder
-        └── settings_dialog.py     # Output directory picker dialog
+        ├── main_window.py     # Main window, state machine, error handling
+        └── settings_dialog.py # Output directory picker
 ```
 
 ---
 
-## Requirements
+## Troubleshooting
 
-- Ubuntu 24.04 LTS (Wayland session)
-- Python 3.12+
-- FFmpeg 6+
-- PipeWire
-- xdg-desktop-portal + xdg-desktop-portal-gnome
+**No audio captured**  
+```bash
+sudo apt install pipewire-pulse
+systemctl --user restart pipewire pipewire-pulse
+```
+
+**Screen picker doesn't appear**  
+```bash
+sudo apt install xdg-desktop-portal xdg-desktop-portal-gnome
+systemctl --user restart xdg-desktop-portal
+```
+
+**`screen-recorder: command not found`**  
+Add `~/.local/bin` to PATH (see above) and restart your terminal.
