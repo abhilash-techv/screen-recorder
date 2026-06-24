@@ -23,6 +23,8 @@ if [[ "${1:-}" == "--remove" ]]; then
     rm -rf  "$INSTALL_DIR"
     rm -f   "$BIN_DIR/$APP_NAME"
     rm -f   "$DESKTOP_DIR/$APP_NAME.desktop"
+    rm -f   "$HOME/.local/share/icons/hicolor/256x256/apps/$APP_NAME.png"
+    gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
     update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
     info "Screen Recorder removed."
     exit 0
@@ -94,6 +96,19 @@ exec "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/src/main.py" "\$@"
 LAUNCHER
 chmod +x "$BIN_DIR/$APP_NAME"
 info "Launcher: $BIN_DIR/$APP_NAME"
+
+# ── icon ──────────────────────────────────────────────────────────────────────
+section "Icon"
+ICON_SRC="$INSTALL_DIR/src/icon.png"
+ICON_DST="$HOME/.local/share/icons/hicolor/256x256/apps/$APP_NAME.png"
+if [[ -f "$ICON_SRC" ]]; then
+    mkdir -p "$(dirname "$ICON_DST")"
+    cp "$ICON_SRC" "$ICON_DST"
+    gtk-update-icon-cache "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+    info "Icon installed: $ICON_DST"
+else
+    warn "icon.png not found in source — using default system icon."
+fi
 
 # ── desktop entry ─────────────────────────────────────────────────────────────
 section "Desktop entry"
