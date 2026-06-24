@@ -1,5 +1,6 @@
 """Settings dialog — output directory picker."""
 
+import logging
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -11,6 +12,8 @@ from PyQt6.QtCore import Qt
 
 from app.settings import AppSettings
 
+logger = logging.getLogger(__name__)
+
 
 class SettingsDialog(QDialog):
     """Modal dialog for editing application settings."""
@@ -18,6 +21,7 @@ class SettingsDialog(QDialog):
     def __init__(self, settings: AppSettings, parent=None) -> None:
         super().__init__(parent)
         self._settings = settings
+        logger.debug("Opening settings dialog.")
         self.setWindowTitle("Settings")
         self.setMinimumWidth(420)
         self.setModal(True)
@@ -62,6 +66,7 @@ class SettingsDialog(QDialog):
             self._dir_edit.text(),
         )
         if chosen:
+            logger.info("Output directory selected in dialog: %s", chosen)
             self._dir_edit.setText(chosen)
 
     def _on_accept(self) -> None:
@@ -69,7 +74,10 @@ class SettingsDialog(QDialog):
         if not chosen.exists():
             try:
                 chosen.mkdir(parents=True)
+                logger.info("Created output directory from settings dialog: %s", chosen)
             except OSError:
+                logger.exception("Failed to create output directory from settings dialog: %s", chosen)
                 pass  # error surfaced later when recording tries to write
         self._settings.output_dir = chosen
+        logger.debug("Settings dialog accepted.")
         self.accept()

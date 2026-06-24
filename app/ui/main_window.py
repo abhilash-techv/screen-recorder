@@ -44,6 +44,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        logger.debug("Creating main window.")
         self._state = RecorderState.IDLE
         self._service = RecordingService()
         self._portal: Optional[ScreenCastPortal] = None
@@ -123,6 +124,7 @@ class MainWindow(QMainWindow):
 
     def _apply_state(self) -> None:
         recording = self._state == RecorderState.RECORDING
+        logger.debug("Applying recorder state: %s", self._state.name)
         self._start_btn.setEnabled(not recording)
         self._stop_btn.setEnabled(recording)
         self._status_label.setText("🔴 Recording…" if recording else "Ready")
@@ -168,31 +170,38 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ handlers
 
     def _on_start(self) -> None:
+        logger.info("Start recording requested.")
+
         # 0. Pre-flight checks
         try:
             _check_gstreamer()
             _check_output_dir(self._settings.output_dir)
         except EnvironmentError as exc:
+            logger.exception("Pre-flight check failed.")
             _show_error(self, "Cannot Start Recording", str(exc))
             return
+        logger.info("Pre-flight checks passed.")
 
         # 1. Negotiate portal / PipeWire stream
         self._status_label.setText("Waiting for screen picker…")
         self._start_btn.setEnabled(False)
 
         try:
+            logger.info("Requesting ScreenCast portal stream.")
             self._portal = ScreenCastPortal()
             self._stream = self._portal.request_stream(
                 source_type=SOURCE_MONITOR,
                 cursor_mode=CURSOR_EMBEDDED,
             )
         except PortalError as exc:
+            logger.exception("ScreenCast portal request failed.")
             _show_error(self, "Screen Capture Error", _portal_message(exc))
             self._status_label.setText("Ready")
             self._start_btn.setEnabled(True)
             return
 
         # 2. Detect audio devices (non-fatal if missing)
+        logger.info("Detecting audio devices.")
         mic      = default_microphone()
         sysaudio = default_system_audio()
 
@@ -200,9 +209,14 @@ class MainWindow(QMainWindow):
             logger.warning("No microphone found — recording without mic.")
         if not sysaudio:
             logger.warning("No system audio monitor found.")
+        if mic:
+            logger.info("Using microphone: %s (%s)", mic.name, mic.description)
+        if sysaudio:
+            logger.info("Using system audio monitor: %s (%s)", sysaudio.name, sysaudio.description)
 
         # 3. Build + launch GStreamer pipeline
         output   = timestamped_output_path(self._settings.output_dir)
+        logger.info("Recording output path: %s", output)
         gst_cmd  = build_gst_pipeline(
             self._stream,
             output_path=str(output),
@@ -214,6 +228,7 @@ class MainWindow(QMainWindow):
         try:
             self._service.start(output, gst_cmd)
         except RecordingError as exc:
+            logger.exception("Recording process failed to start.")
             _show_error(self, "Recording Error", _recording_message(exc))
             self._cleanup_portal()
             self._status_label.setText("Ready")
@@ -223,15 +238,20 @@ class MainWindow(QMainWindow):
         self._record_start = datetime.now()
         self._state = RecorderState.RECORDING
         self._apply_state()
+        logger.info("Recording started.")
 
     def _on_settings(self) -> None:
+        logger.info("Settings requested.")
         dlg = SettingsDialog(self._settings, parent=self)
         dlg.exec()
+        logger.debug("Settings dialog closed.")
 
     def _on_stop(self) -> None:
+        logger.info("Stop recording requested.")
         try:
             self._service.stop()
         except RecordingError as exc:
+            logger.exception("Failed to stop recording.")
             _show_error(self, "Stop Error", str(exc))
             return
         finally:
@@ -240,18 +260,24 @@ class MainWindow(QMainWindow):
         self._record_start = None
         self._state = RecorderState.IDLE
         self._apply_state()
+        logger.info("Recording stopped.")
 
     # --------------------------------------------------------- helpers
 
     def _cleanup_portal(self) -> None:
         if self._portal and self._stream:
+            logger.debug("Cleaning up portal session: %s", self._stream.session_path)
             self._portal.close_session(self._stream.session_path)
         self._portal = None
         self._stream = None
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        logger.info("Main window close requested.")
         if self._service.is_recording:
-            self._service.stop()
+            try:
+                self._service.stop()
+            except RecordingError:
+                logger.exception("Failed to stop recording during close.")
         self._cleanup_portal()
         super().closeEvent(event)
 
@@ -261,6 +287,7 @@ class MainWindow(QMainWindow):
 def _check_gstreamer() -> None:
     """Raise EnvironmentError if gst-launch-1.0 or pipewiresrc are missing."""
     import shutil
+    logger.debug("Checking for gst-launch-1.0.")
     if not shutil.which("gst-launch-1.0"):
         raise EnvironmentError(
             "GStreamer is not installed.\n\n"
@@ -272,6 +299,7 @@ def _check_gstreamer() -> None:
 
 def _check_output_dir(path: Path) -> None:
     """Raise EnvironmentError if output directory is not writable."""
+    logger.debug("Checking output directory: %s", path)
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -329,6 +357,7 @@ def _recording_message(exc: RecordingError) -> str:
 
 def _show_error(parent: QMainWindow, title: str, message: str) -> None:
     """Show a critical error dialog with word-wrapped message."""
+    logger.error("Showing error dialog '%s': %s", title, message)
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Icon.Critical)
     box.setWindowTitle(title)

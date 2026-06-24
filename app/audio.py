@@ -31,7 +31,10 @@ def list_microphones() -> list[AudioDevice]:
 
     Falls back to an empty list if pactl is unavailable (e.g. headless CI).
     """
-    return _list_pa_devices("sources")
+    devices = _list_pa_devices("sources")
+    microphones = [d for d in devices if not d.name.endswith(".monitor")]
+    logger.debug("Detected %d microphone candidates.", len(microphones))
+    return devices
 
 
 def list_system_audio_monitors() -> list[AudioDevice]:
@@ -42,7 +45,9 @@ def list_system_audio_monitors() -> list[AudioDevice]:
     that captures all audio playing through that sink.
     """
     sources = _list_pa_devices("sources")
-    return [s for s in sources if s.name.endswith(".monitor")]
+    monitors = [s for s in sources if s.name.endswith(".monitor")]
+    logger.debug("Detected %d system audio monitor candidates.", len(monitors))
+    return monitors
 
 
 def default_microphone() -> Optional[AudioDevice]:
@@ -51,10 +56,13 @@ def default_microphone() -> Optional[AudioDevice]:
     # Prefer explicitly flagged default; fall back to first non-monitor source
     for d in devices:
         if d.is_default and not d.name.endswith(".monitor"):
+            logger.debug("Selected default microphone: %s", d.name)
             return d
     for d in devices:
         if not d.name.endswith(".monitor"):
+            logger.debug("Selected first microphone fallback: %s", d.name)
             return d
+    logger.debug("No microphone device selected.")
     return None
 
 
@@ -63,8 +71,14 @@ def default_system_audio() -> Optional[AudioDevice]:
     monitors = list_system_audio_monitors()
     for d in monitors:
         if d.is_default:
+            logger.debug("Selected default system audio monitor: %s", d.name)
             return d
-    return monitors[0] if monitors else None
+    selected = monitors[0] if monitors else None
+    if selected:
+        logger.debug("Selected first system audio monitor fallback: %s", selected.name)
+    else:
+        logger.debug("No system audio monitor selected.")
+    return selected
 
 
 # ------------------------------------------------------------------ FFmpeg arg builders
@@ -119,6 +133,7 @@ def _list_pa_devices(kind: str) -> list[AudioDevice]:
     kind: 'sources' or 'sinks'
     """
     try:
+        logger.debug("Running pactl list %s.", kind)
         result = subprocess.run(
             ["pactl", "list", kind],
             capture_output=True,
@@ -136,7 +151,9 @@ def _list_pa_devices(kind: str) -> list[AudioDevice]:
         logger.warning("pactl list %s failed: %s", kind, result.stderr.strip())
         return []
 
-    return _parse_pactl_output(result.stdout)
+    devices = _parse_pactl_output(result.stdout)
+    logger.debug("pactl listed %d %s devices.", len(devices), kind)
+    return devices
 
 
 def _parse_pactl_output(output: str) -> list[AudioDevice]:

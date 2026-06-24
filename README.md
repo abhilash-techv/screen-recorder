@@ -58,6 +58,24 @@ python main.py
 
 ---
 
+## Logs
+
+The app writes detailed debug logs to:
+
+```text
+~/.local/state/screen-recorder/screen-recorder.log
+```
+
+If `XDG_STATE_HOME` is set, logs are written under:
+
+```text
+$XDG_STATE_HOME/screen-recorder/screen-recorder.log
+```
+
+Log files rotate automatically after they grow, keeping up to 5 backups.
+
+---
+
 ## Audio
 
 | Source | Behaviour |

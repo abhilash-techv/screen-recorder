@@ -63,10 +63,12 @@ class ScreenCastPortal:
     _TIMEOUT_S = 60  # seconds to wait for user to pick a source
 
     def __init__(self) -> None:
+        logger.debug("Initializing ScreenCast portal connection.")
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self._bus = dbus.SessionBus()
         self._portal = self._bus.get_object(_PORTAL_BUS, _PORTAL_PATH)
         self._sc = dbus.Interface(self._portal, _PORTAL_SC)
+        logger.debug("ScreenCast portal connection initialized.")
 
     # ---------------------------------------------------------- public API
 
@@ -115,6 +117,7 @@ class ScreenCastPortal:
         token = _make_token()
         session_token = _make_token()
         req_path = _request_path(self._bus.get_unique_name(), token)
+        logger.debug("Creating portal session with request path: %s", req_path)
 
         def _on_response(response: int, results: dict) -> None:
             if response != 0:
@@ -157,6 +160,12 @@ class ScreenCastPortal:
 
         token = _make_token()
         req_path = _request_path(self._bus.get_unique_name(), token)
+        logger.debug(
+            "Selecting portal sources. request_path=%s source_type=%s cursor_mode=%s",
+            req_path,
+            source_type,
+            cursor_mode,
+        )
 
         def _on_response(response: int, results: dict) -> None:
             if response != 0:
@@ -196,6 +205,7 @@ class ScreenCastPortal:
 
         token = _make_token()
         req_path = _request_path(self._bus.get_unique_name(), token)
+        logger.debug("Starting portal stream with request path: %s", req_path)
 
         def _on_response(response: int, results: dict) -> None:
             if response != 0:
@@ -233,10 +243,12 @@ class ScreenCastPortal:
     def _open_pipewire_remote(self, session_path: str) -> int:
         """Step 4 — OpenPipeWireRemote → returns file descriptor integer."""
         try:
+            logger.debug("Opening PipeWire remote for session: %s", session_path)
             fd_obj = self._sc.OpenPipeWireRemote(session_path, {})
             # dbus-python wraps fds in dbus.types.UnixFd; .take() returns int
             return fd_obj.take()
         except dbus.DBusException as exc:
+            logger.exception("OpenPipeWireRemote failed.")
             raise PortalError(f"OpenPipeWireRemote failed: {exc}") from exc
 
 
@@ -253,6 +265,7 @@ def _request_path(sender: str, token: str) -> str:
 
 def _run_loop_with_timeout(loop: GLib.MainLoop, timeout_s: int) -> None:
     def _cb() -> bool:
+        logger.warning("Portal response loop timed out after %d seconds.", timeout_s)
         loop.quit()
         return False
     GLib.timeout_add_seconds(timeout_s, _cb)
@@ -288,6 +301,12 @@ def build_gst_pipeline(
     """
     has_mic = bool(mic_device)
     has_sys = bool(sys_device)
+    logger.debug(
+        "Building GStreamer pipeline. output=%s has_mic=%s has_system_audio=%s",
+        output_path,
+        has_mic,
+        has_sys,
+    )
 
     # gst-launch-1.0 accepts individual tokens; build as a list and join with
     # spaces into a single pipeline string (Popen receives it as one argument).
@@ -351,7 +370,9 @@ def build_gst_pipeline(
 
     # Pass each token as a separate argv element — gst-launch-1.0 does NOT
     # accept the entire pipeline as one quoted string argument.
-    return ["gst-launch-1.0", "-e"] + parts
+    command = ["gst-launch-1.0", "-e"] + parts
+    logger.debug("Built GStreamer pipeline with %d tokens.", len(command))
+    return command
 
 
 # Keep for backward compat (unused but avoids import errors)

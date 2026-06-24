@@ -43,10 +43,12 @@ class RecordingService:
             RecordingError: If already recording or FFmpeg fails to start.
         """
         if self.is_recording:
+            logger.warning("Start requested while a recording is already active.")
             raise RecordingError("Recording already in progress.")
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        logger.info("Starting recorder for output: %s", output_path)
         logger.info("Starting recorder:\n  %s", " ".join(ffmpeg_args))
 
         # pass_fds ensures any PipeWire fd in the command stays open in the
@@ -63,12 +65,16 @@ class RecordingService:
                 pass_fds=extra_fds,
             )
         except FileNotFoundError as exc:
+            logger.exception("Recorder executable was not found.")
             raise RecordingError(
                 "Recorder not found. Install with:\n"
                 "  sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire"
             ) from exc
         except OSError as exc:
+            logger.exception("Failed to launch recorder process.")
             raise RecordingError(f"Failed to launch recorder: {exc}") from exc
+
+        logger.info("Recorder process launched with pid=%d.", self._process.pid)
 
         # Bail early if the process exits immediately (bad pipeline, missing plugin…)
         # Use 2 s — GStreamer needs more startup time than FFmpeg.
@@ -78,9 +84,10 @@ class RecordingService:
             pass  # still running — good
         else:
             stderr = self._read_stderr()
+            return_code = self._process.returncode
             self._process = None
-            logger.error("Recorder stderr: %s", stderr)
-            raise RecordingError(f"FFmpeg exited immediately.\n{stderr}")
+            logger.error("Recorder exited immediately with code %s. stderr: %s", return_code, stderr)
+            raise RecordingError(f"Recorder exited immediately.\n{stderr}")
 
     def stop(self) -> None:
         """
@@ -90,6 +97,7 @@ class RecordingService:
             RecordingError: If no recording is active.
         """
         if not self.is_recording:
+            logger.warning("Stop requested with no active recording.")
             raise RecordingError("No recording in progress.")
 
         proc = self._process
@@ -117,7 +125,7 @@ class RecordingService:
                 proc.wait()
 
         self._process = None
-        logger.info("FFmpeg stopped.")
+        logger.info("Recorder stopped with code %s.", proc.returncode)
 
     # -------------------------------------------------------------- private
 

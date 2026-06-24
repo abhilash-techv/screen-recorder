@@ -5,18 +5,15 @@ import sys
 
 from PyQt6.QtWidgets import QApplication
 
+from app.logging_config import configure_logging
 from app.ui.main_window import MainWindow
+
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    # Setup basic logging to stdout
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
-    logger = logging.getLogger(__name__)
-    logger.info("Initializing application...")
+    log_path = configure_logging()
+    logger.info("Initializing application. Log file: %s", log_path)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Screen Recorder")
@@ -24,8 +21,11 @@ def main() -> None:
 
     window = MainWindow()
     window.show()
+    logger.info("Main window shown.")
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    logger.info("Application exited with code %s.", exit_code)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

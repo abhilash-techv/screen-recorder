@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Screen Recorder
+Comment=Record your screen with audio on Wayland
+Exec=screen-recorder
+Icon=screen-recorder
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=screen;record;capture;wayland;pipewire;
+StartupWMClass=ScreenRecorder
